@@ -1,13 +1,74 @@
 # Image Translation
 
-## Synchronous translation APIs
+基于 PaddleOCR 3.x 与多模态大模型（Model Harbor / OpenAI 兼容聊天接口）的图片文字识别、翻译与回填服务，统一提供 REST API、静态工作台 API 与 MCP 接口，原图与译图统一经 File Service 持久化。
 
-Both REST APIs keep the HTTP request open until translation finishes. There is
-no task submission or status polling API.
+```text
+外部调用方 / 静态工作台 / MCP 客户端
+        │ HTTP / Multipart / Streamable HTTP
+        ▼
+Image Translation (:8000)
+        ├─ REST:  POST /llm/image-translate          （公开 URL 同步翻译）
+        ├─ 内部:  POST /internal/image-translate     （二进制图片流，默认关闭）
+        ├─ 网页:  /api/web/images/*                  （上传、同步/异步翻译、文件代理）
+        ├─ MCP:   /mcp                               （translate_image_from_url）
+        └─ 依赖:  PaddleOCR 3.x ──▶ 模型网关 (/v1/chat/completions) ──▶ File Service (+ 可选 Task Service)
+```
 
-### URL input → stored result URL (public REST contract)
+- **部署约束**：OCR 运行时为进程内单例，**每个服务实例只运行一个 Uvicorn worker**（多 worker 会重复加载 OCR 模型并倍增显存/内存）。
+- **强配置校验**：所有配置统一经 `image_translation.config.get_settings()` 加载，启动时校验必填项、路径、提示词与词表，缺失或非法直接抛出 `ConfigurationError`。
 
-`POST /llm/image-translate` accepts JSON containing a **complete HTTP(S) URL**:
+## 快速开始
+
+### 1. 准备独立环境并安装
+
+建议使用独立虚拟环境，避免 PaddleOCR 3.x / PaddleX 的 OpenCV 依赖与 vLLM 等模型服务冲突：
+
+```bash
+conda create -n image-translation python=3.10 -y
+conda activate image-translation
+```
+
+按目标硬件安装依赖：
+
+| 场景 | 安装命令 |
+| --- | --- |
+| CPU 环境（含开发测试） | `python -m pip install -e '.[cpu,dev]' && python -m pip check` |
+| GPU 环境（以 CUDA 13 / Blackwell 为例） | 先装 `python -m pip install paddlepaddle-gpu==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu130/`，再装 `python -m pip install -e '.[gpu,dev]' && python -m pip check` |
+| 仅核心与测试（不含 Paddle） | `python -m pip install -e '.[dev]'` |
+
+### 2. 配置并启动
+
+```bash
+cp .env.example .env
+# 按需修改 .env 中的 OCR_DEVICE、LLM_API_BASE_URL、FILE_SERVICE_* 与字体路径
+python server.py
+```
+
+默认监听 `0.0.0.0:8000`。启动后可通过探针检查服务与 OCR 就绪状态：
+
+```bash
+curl --fail http://127.0.0.1:8000/health/live
+curl --fail http://127.0.0.1:8000/health/ready
+```
+
+## 对外接口
+
+### 接口总览
+
+| 路径 | 方式 | 说明 |
+| --- | --- | --- |
+| `POST /llm/image-translate` | 同步 REST | 接收完整 HTTP(S) 图片 URL，翻译并持久化至 File Service（路径可通过 `API_IMAGE_TRANSLATE_PATH` 自定义） |
+| `POST /internal/image-translate` | 同步内部 | 接收原始图片字节流并返回译图字节流；默认关闭且不暴露在 OpenAPI |
+| `POST /api/web/images/upload` | 网页上传 | Multipart 上传 `file`（JPG/PNG/WEBP，≤ 20 MiB），校验内容后存入 File Service |
+| `POST /api/web/images/translate` | 网页同步 | 复用 URL 翻译流程，支持传可选 UUID `file_id` 自动续签链接 |
+| `POST /api/web/images/tasks` | 网页异步 | 异步提交翻译任务（返回 `202`），配合 `GET /api/web/images/tasks/{native_id}` 轮询状态 |
+| `GET /api/web/images/files/{file_id}/content` | 文件代理 | 以服务端身份向 File Service 流式读取文件（支持 `?download=true`，响应 `no-store`） |
+| `POST /mcp` | MCP | Streamable HTTP 端点，提供 `translate_image_from_url` 工具 |
+| `GET /health/live` / `/health/ready` | 健康探针 | 进程存活 / OCR 运行时就绪检查 |
+
+### 1. 公开同步翻译（`POST /llm/image-translate`）
+
+保持 HTTP 连接直至翻译完成，接受完整 HTTP(S) 图片 URL（不支持凭据或 `#fragment`）：
 
 ```bash
 curl -X POST http://127.0.0.1:8000/llm/image-translate \
@@ -15,172 +76,131 @@ curl -X POST http://127.0.0.1:8000/llm/image-translate \
   -d '{"image_url":"https://example.com/image.png","language":"en_zh","segment":false}'
 ```
 
+响应示例（包含短期链接及持久化的 `source_files[]` / `files[]` 元数据，每项含稳定 UUID `file_id`）：
+
 ```json
 {
   "status": "success",
   "request_id": "generated-uuid",
-  "source_url": "https://example.com/image.png",
-  "translated_url": "https://files.example.com/file/image-translations/translations/generated-uuid.png",
+  "source_url": "https://files.example.com/...",
+  "source_files": [{"file_id": "...", "file_url": "..."}],
+  "translated_url": "https://files.example.com/...",
+  "files": [{"file_id": "...", "file_url": "..."}],
   "data": [],
   "duration_ms": 1234
 }
 ```
 
-The service downloads the source with a byte limit and total deadline, uploads a separate
-copy to File Service, translates it, then uploads the result. The response includes
-`source_files[]` and `files[]`, each with a UUID `file_id` and a short-lived URL.
-All HTTP(S) inputs follow the same checks, including old object-storage URLs.
-Each redirect is checked and DNS connections are pinned to validated public addresses.
-Explicit private hosts can be allowed with `API_URL_IMPORT_ALLOWED_HOSTS` (CSV).
-Source query strings are preserved; caller credentials and environment proxies are not forwarded.
-Compressed HTTP responses are rejected. Failure to save either file fails the request.
+- **下载安全与限制**：下载前逐跳检查重定向并固定解析到的公网 IP（保留原查询串，不转发调用方凭据与环境代理），拒绝压缩 HTTP 响应；需访问特定内网域名时通过 `API_URL_IMPORT_ALLOWED_HOSTS`（逗号分隔）放行。
+- **默认输入上限**：单图 `20 MiB`、`4000 万` 像素、下载超时 `15 秒`、最多 `3` 次重定向（均可通过 `API_*` 变量调整；OCR 与模型上游各自沿用独立超时）。
 
-### Raw image input → raw image output (internal only)
+### 2. 内部二进制翻译（`POST /internal/image-translate`）
 
-`POST /internal/image-translate?language=en_zh&segment=false` accepts an image as
-the raw request body and returns image bytes with the appropriate `Content-Type`.
-It neither downloads nor stores images. It is disabled by default, absent from
-OpenAPI, and registered only when the following settings are supplied:
+仅在配置以下变量后启用（开启但未设 Token 会导致启动校验失败），同时建议在网关层限制仅允许内网访问：
 
 ```dotenv
 API_BINARY_ENABLED=true
 API_BINARY_TOKEN=replace-with-a-strong-service-token
 ```
 
-Enabling it without a token fails configuration validation. Restrict this route
-to internal traffic at the gateway as well.
-
 ```bash
-curl -X POST 'http://127.0.0.1:8000/internal/image-translate?language=en_zh' \
+curl -X POST 'http://127.0.0.1:8000/internal/image-translate?language=en_zh&segment=false' \
   -H "Authorization: Bearer $API_BINARY_TOKEN" \
   -H 'Content-Type: image/png' \
   --data-binary @input.png \
   --output translated.png
 ```
 
-JPEG, PNG, WebP, BMP and TIFF output encoding follows the existing format-aware
-encoding behavior. Both paths validate image decoding and pixel count before
-OCR. Defaults are 20 MiB of input bytes, 40 million pixels, 15 seconds for source
-downloads, and 3 redirects. Configure `API_MAX_IMAGE_BYTES`,
-`API_MAX_IMAGE_PIXELS`, `API_DOWNLOAD_TIMEOUT_SECONDS`, and `API_MAX_REDIRECTS` as
-needed. These are download/input bounds, not an end-to-end translation deadline;
-OCR and model upstreams retain their existing timeout settings.
+- 直接接收原始图片字节（不执行远程下载），解码校验后经 File Service 持久化原图与译图，并返回译图字节（JPEG/PNG/WebP/BMP/TIFF 保持原格式编码规则）。
+- 响应头返回 `X-Request-ID`、`X-Source-File-ID` 与 `X-File-ID`（可用 `curl -D headers.txt` 捕获）；失败时仍返回 JSON 错误体。
 
-Invalid request schemas return 422; invalid images/unsafe URLs return 400;
-oversized images return 413; binary authentication failures return 401;
-unsupported binary request media types return 415; download/upstream HTTP errors
-return 502; download/OCR/model timeouts return 504; other processing/storage failures
-return 500. Error bodies are JSON even for the binary endpoint.
+### 3. 静态翻译工作台 API（`/api/web/images/*`）
 
-Model connection failures, failed statuses, malformed responses, missing results,
-and empty translations abort the entire synchronous request with 502. This also
-applies to recognition and language-detection model failures. Upstream errors are
-logged with tracebacks and bounded response details; no incomplete image is
-rendered or uploaded. Images with no detected text still return normally.
+供纯静态前端 `translation-web` 调用，服务端代持 `FILE_SERVICE_TOKEN`（严禁写入前端 `VITE_*` 变量）：
 
-REST translation responses include `X-Request-ID`; URL success JSON contains the
-same `request_id`. Binary callers can capture it with `curl -D headers.txt`.
-Processing errors also include this header; schema validation (422), binary
-authentication (401), and unsupported media type (415) are rejected before an ID
-is assigned. The service does not connect to a database or store processing
-records. Business task status and history belong to the calling application.
-Both URL and binary requests persist source and result via File Service. Binary responses expose `X-Source-File-ID` and `X-File-ID`.
+- **上传与续签**：`POST /api/web/images/upload` 校验文件扩展名与真实图片格式后上传，不自动重试；`translate` 与 `tasks` 传入 `file_id` 时先向 File Service 续签 URL（续签失败保留原 `file_id`）。
+- **异步任务**：`POST /api/web/images/tasks` 单实例并发上限 `16`（超限返回 `429`），状态缓存在本机内存并同步上报至可选的 `task-service`；任务过期或服务重启后轮询返回 `404`。
+- **文件代理**：`GET /api/web/images/files/{file_id}/content` 每次校验 File Service ACL，不支持 `Range` 请求头。
+- **反向代理建议**：将前端路径（如 `/translation/api/images/`）反代至 `/api/web/images/`，请求体上限不低于 `21 MiB`，读取超时建议 `240 秒`。原生 `/llm/image-translate` 与 MCP 契约保持不变。
 
-## Runtime configuration
+### 4. MCP 接入（`/mcp`）
 
-All deployment-specific settings are read through
-`image_translation.config.get_settings()`. Application modules do not read
-environment variables directly.
+同进程默认在 `http://127.0.0.1:8000/mcp` 暴露 Streamable HTTP 端点，提供工具：
 
-Create the local configuration before starting the service:
-
-```bash
-cp .env.example .env
+```text
+translate_image_from_url(image_url, language, segment=False, dry_run=False)
 ```
 
-Install the project and development test dependencies in the active virtual
-environment:
+- 与公开 REST 共用下载、翻译与 File Service 持久化链路；调用时**必须显式指定 `language`**。
+- 设置 `dry_run=true` 仅校验 URL 语法与参数并返回执行计划，不执行 DNS 解析、下载、OCR、翻译或上传。
+- 本地调试：`npx -y @modelcontextprotocol/inspector` 并连接 `http://127.0.0.1:8000/mcp`。
+- **安全提示**：`MCP_ALLOWED_HOSTS` 与 `MCP_ALLOWED_ORIGINS` 默认仅放行本机；对外暴露前须替换为精确域名/来源，并在网关层配置 TLS、鉴权与限流（服务本身未内置 OAuth）。
 
-```bash
-python -m pip install -e '.[dev]'
-```
+### 5. 错误码、失败语义与追踪
 
-For a CPU-only OCR environment, include the optional PaddlePaddle runtime:
+- **状态码**：`400` 无效图片或非法 URL、`401` 内部接口鉴权失败、`413` 图片超限、`415` 内部接口 `Content-Type` 不支持、`422` 请求体校验失败、`502` 下载/上游模型/文件服务异常、`504` 下载/OCR/模型超时、`500` 其他处理或存储异常。
+- **严格失败策略**：识别、语种检测或翻译任一环节出现连接异常、非成功状态、截断或空译文，立即以 `502` 中止整次请求，不渲染也不上传残缺图片；未检测到文字的图片则正常返回。
+- **请求追踪**：REST 响应（含处理错误）均携带 `X-Request-ID`（与 URL 响应体 `request_id` 一致；`422`/`401`/`415` 在分配 ID 前拦截）。本服务不直连业务数据库，业务任务记录由调用方或 `task-service` 维护。
 
-```bash
-python -m pip install -e '.[cpu,dev]'
-```
+## 语言方向与字体配置
 
-GPU deployments should install PaddlePaddle GPU separately instead of using
-the `cpu` extra. For the Blackwell server with a CUDA 13-capable driver:
+`any_<target>` 模式自动检测源语言并翻译到目标语言；同时兼容 `en_zh`（REST 默认值）与 `zh_en`。
 
-```bash
-python -m pip install paddlepaddle-gpu==3.3.0 \
-  -i https://www.paddlepaddle.org.cn/packages/stable/cu130/
-python -m pip install -e '.[gpu,dev]'
-python -m pip check
-```
+| 模式 | 目标语言 | 字体环境变量 |
+| --- | --- | --- |
+| `any_zh_cn` / `any_zh` | 简体中文（支持简繁互转，`any_zh` 为兼容别名） | `FONT_ZH_CN_FILE` |
+| `any_zh_tw` | 繁体中文（台湾，支持简繁互转） | `FONT_ZH_TW_FILE` |
+| `any_en` / `any_fr` / `any_de` / `any_nl` / `any_pt` / `any_es` / `any_it` / `any_id` | 英 / 法 / 德 / 荷 / 葡 / 西 / 意 / 印尼语 | `FONT_LATIN_FILE` |
+| `any_ja` / `any_ko` | 日语 / 韩语 | `FONT_JA_FILE` / `FONT_KO_FILE` |
+| `any_ar` | 现代标准阿拉伯语（Pillow 含 `libraqm` 时启用 RTL 排布） | `FONT_ARABIC_FILE` |
+| `any_ru` | 俄语 | `FONT_CYRILLIC_FILE` |
+| `any_th` / `any_vi` | 泰语 / 越南语 | `FONT_THAI_FILE` / `FONT_VIETNAMESE_FILE` |
 
-Select the OCR device explicitly in `.env`:
+- **回退与加载**：语种字体未配置时回退至 `FONT_FILE`（中文先回退 `FONT_ZH_FILE` 再回退 `FONT_FILE`）。字体路径在启动时读取、首次渲染对应语种时按需加载，部署前须确保对应 Noto 字体文件已就位。
+- **字重渲染**：可变 Noto 字体（`*-VF.ttf`）在测量与绘制时均固定按 Medium（`500`）字重渲染；静态字体沿用文件内置字重（推荐使用 Medium 或 Semibold）。
 
-```dotenv
-# Safe default, including environments with the CPU PaddlePaddle wheel
-OCR_DEVICE=cpu
-OCR_GPU_ID=0
-OCR_VERSION=PP-OCRv4
-```
+## 运行配置与外部集成
 
-Set `OCR_DEVICE=gpu` on a GPU deployment. `OCR_GPU_ID` is the zero-based index
-among the GPUs visible to the process. Startup fails immediately if the
-installed PaddlePaddle runtime has no CUDA support or the requested GPU does
-not exist; it never silently falls back to CPU. The environment variable
-selects a device but does not replace the installed runtime, so GPU mode still
-requires a CUDA-compatible `paddlepaddle-gpu` package.
+环境变量优先于 `.env` 文件；可通过 `IMAGE_TRANSLATION_ENV_FILE` 指定其他配置文件。路由、提示词与不翻译词表变更均需重启生效（本地开发可开启 `SERVER_RELOAD=true`）。
 
-The service uses PaddleOCR 3.x and converts its structured results back into
-the existing internal OCR contract. MCP uses the complete URL contract described above. `OCR_VERSION=PP-OCRv4` preserves the previous PaddleOCR 2.9 model
-baseline; it can be changed independently after image-quality regression tests.
+### 核心配置速查
 
-Use a dedicated environment for this service. PaddleOCR 3.x installs PaddleX
-and its matching OpenCV contrib runtime; current vLLM environments may require
-different OpenAI/OpenCV packages. Installing OCR dependencies inside a vLLM
-environment can therefore replace packages used by the model server.
-For example:
+| 分组 | 关键变量与说明 |
+| --- | --- |
+| **服务与输入** | `SERVER_HOST`/`PORT`/`RELOAD`、`API_IMAGE_TRANSLATE_PATH`（默认 `/llm/image-translate`）、`API_BINARY_ENABLED`/`TOKEN`、`API_MAX_IMAGE_BYTES`（20 MiB）、`API_MAX_IMAGE_PIXELS`（40M）、`API_DOWNLOAD_TIMEOUT_SECONDS`（15）、`API_MAX_REDIRECTS`（3）、`API_URL_IMPORT_ALLOWED_HOSTS` |
+| **OCR 运行时** | `OCR_DEVICE`（`cpu` 默认 / `gpu`）、`OCR_GPU_ID`（进程可见 GPU 索引，默认 `0`）、`OCR_VERSION`（默认 `PP-OCRv4`）、`OCR_REQUIRE_LOCAL_MODELS`、`OCR_*_MODEL_DIR`、`OCR_TASK_TIMEOUT_SECONDS`（180） |
+| **模型网关** | `LLM_API_BASE_URL`、`LLM_CHAT_ENDPOINT`（默认 `/v1/chat/completions`）、`LLM_MODEL`（默认 `gemma4-26b-a4b`）、`LLM_API_KEY`、`LLM_BATCH_SIZE`（并发数，默认 `1`）、`LLM_TRANSLATION_TIMEOUT_SECONDS`、`LLM_RECOGNITION_TIMEOUT_SECONDS` |
+| **提示词与词表** | `PROMPTS_DIR`（默认 `configs/prompts`，含 `vision.json` 与 `translations.json`）、`NO_TRANSLATE_TERMS_FILE`（默认 `configs/no_translate_terms.json`） |
+| **MCP** | `MCP_ENABLED`（`true`）、`MCP_PATH`（`/mcp`）、`MCP_ALLOWED_HOSTS`、`MCP_ALLOWED_ORIGINS`、`MCP_MAX_CONCURRENCY`（`2`） |
+| **文件服务** | `FILE_SERVICE_BASE_URL`、`FILE_SERVICE_TOKEN`、`FILE_SERVICE_STORAGE_NAMESPACE`（`default`）、`FILE_SERVICE_TIMEOUT_SECONDS`（`120`） |
+| **任务跟踪（可选）** | `TASK_SERVICE_BASE_URL`、`TASK_SERVICE_TOKEN`、`TASK_SERVICE_OWNER_ID`、`TASK_SERVICE_DATABASE_URL`、`TASK_SERVICE_CONTEXT_TOKEN` |
 
-```bash
-conda create -n image-translation python=3.10 -y
-conda activate image-translation
-python -m pip install -e '.[cpu,dev]'
-python -m pip check
-```
+### OCR 设备说明
 
-Then update the upstream LLM/VLM URLs, File Service URL, font file, and test directories
-in `.env`. Process environment variables override values from the file. To load
-a different file, set `IMAGE_TRANSLATION_ENV_FILE` to its path.
+设置 `OCR_DEVICE=gpu` 时须已安装匹配 CUDA 版本的 `paddlepaddle-gpu`。若运行时不支持 CUDA 或指定的 `OCR_GPU_ID` 不存在，启动会**立即失败，不会静默回退到 CPU**。`OCR_VERSION=PP-OCRv4` 保持现有效果基线，切换版本前建议完成图像质量回归测试。
 
-Terms that should remain untranslated are maintained in
-`configs/no_translate_terms.json`, grouped by category. Its location is set by
-`NO_TRANSLATE_TERMS_FILE`; changing the terms takes effect after a restart.
+### Model Harbor 聊天网关接入
 
-LLM/VLM prompt templates use structured JSON under `configs/prompts/`:
-`vision.json` contains recognition prompts, and `translations.json` contains
-all `translate_*` prompts. Set `PROMPTS_DIR` to use a different directory;
-changes take effect after a restart.
+OCR 视觉识别、语种检测与文本翻译统一调用 `LLM_API_BASE_URL` + `LLM_CHAT_ENDPOINT`（默认 `/v1/chat/completions`）：
 
-Configuration is validated on startup. Missing required URLs, endpoints,
-prompts, or paths raise a `ConfigurationError` with the exact variable name.
+- 将 `LLM_MODEL` 设为网关已注册的多模态模型（默认 `gemma4-26b-a4b`，网关与引擎须已启用图片输入），网关开启鉴权时配置 `LLM_API_KEY`。
+- 请求显式关闭 thinking 和流式输出（`enable_thinking=false`、`stream=false`）；每段文本或图片独立请求，由 `LLM_BATCH_SIZE` 控制并发并保持输入顺序。
 
-Start the service from the repository root:
+### File Service 接入
 
-```bash
-python server.py
-```
+所有上传、URL 导入副本与译图结果均经 File Service 持久化，完整规范见 [文件服务接入](docs/file-service-integration.md)。若上传报 `401 invalid_service_identity`，请核对服务加载的 `FILE_SERVICE_TOKEN` 是否与文件服务一致，以及文件服务是否允许服务 Token 对应的无用户调用（`FILE_SERVICE_LEGACY_USER_ID`）。
 
-## Production GPU container
+### 跨工具任务管理（可选）
 
-`Dockerfile.gpu` is the production image. It installs PaddlePaddle GPU 3.3.0
-for CUDA 13, installs the application without development dependencies, and
-downloads these fixed models while the image is built:
+配置 `TASK_SERVICE_BASE_URL`、`TASK_SERVICE_TOKEN` 与 `TASK_SERVICE_DATABASE_URL`（或挂载 `task-service` 生成的 `.env.task-service`，进程环境优先）后自动接入同级 `task-service`；未配置时保持完全独立运行：
+
+- 在共享执行边界统一登记任务，避免网页端与 MCP 重复记录。
+- 跟踪状态与待报送快照保存在 PostgreSQL 的 `task_mgmt` schema（仅维护 `producer_*` 表，启动前由 `task-service` 执行 Alembic 迁移），支持多实例租约与内部 `/internal/task-tracking/*` 校准（无需暴露至公网）。
+- 详细配置与表结构见同级 `task-service/README.md` 与 `task-service/docs/postgresql.md`。
+
+## Docker 生产部署（GPU）
+
+`Dockerfile.gpu` 为生产镜像（`Dockerfile` 仅为轻量开发镜像）：基于 CUDA 13 安装 PaddlePaddle GPU `3.3.0` 与 `.[gpu]`，并在**构建期**通过 ModelScope 快照 API 预下载 3 个固定英文 `PP-OCRv4` 模型至 `/opt/paddlex-cache/official_models`，同时写入 SHA-256 清单 `/opt/paddlex-cache/models.sha256.json`。
 
 ```text
 PP-LCNet_x1_0_textline_ori
@@ -188,72 +208,58 @@ PP-OCRv4_mobile_det
 en_PP-OCRv4_mobile_rec
 ```
 
-The models are stored inside the image under
-`/opt/paddlex-cache/official_models`. The build also writes
-`/opt/paddlex-cache/models.sha256.json`, containing the size and SHA-256 digest
-of every model file. Production startup does not download models.
+- 构建期不导入 Paddle 推理运行时，**无需 GPU 或 `libcuda.so.1`**；容器启动前由入口脚本校验本地模型完整性，运行时不联网下载。
+- 宿主机仅需兼容的 NVIDIA 驱动、Docker Engine、Docker Compose 与 NVIDIA Container Toolkit（无需安装 Conda、Paddle 或模型文件）。镜像体积主要由 PaddlePaddle GPU 及 CUDA/cuDNN 依赖决定，建议在 CI 构建推送私有仓库供生产拉取。
 
-Build-time prefetch downloads files directly through ModelScope's snapshot API;
-it does not initialize PaddleOCR or import the Paddle inference runtime. Building
-the image requires no GPU or `libcuda.so.1`. GPU Paddle is loaded only in a running
-container with NVIDIA GPU access. The prefetch helper supports the fixed English
-PP-OCRv4 models listed above, and rejects other language/version/source options.
+### 生产日常操作
 
-For explicit local model directories, runtime reads `Global.model_name` from
-each `inference.yml` and passes both the model name and directory to PaddleOCR.
-PaddleOCR ignores `lang`/`ocr_version` when local directories are supplied; names
-must be explicit to avoid mixing bundled PP-OCRv4 files with SDK default models.
+生产 Compose 从 `.env.production` 读取容器配置，默认把宿主机端口 `8030` 映射到容器端口 `8000`。首次部署且该文件尚不存在时，运行 `cp .env.production.example .env.production`，填写实际模型网关、File Service 地址与凭据。直接运行 `python server.py` 时使用本地 `.env`。
 
-Prepare the production configuration:
+**只改 `.env.production`**，重新创建容器即可加载新值。
 
 ```bash
-cp .env.production.example .env.production
+docker compose -f docker-compose.production.yml up -d --force-recreate image-translation
+docker compose -f docker-compose.production.yml ps
+docker compose -f docker-compose.production.yml logs --tail=100 -f image-translation
 ```
 
-Update the LLM/VLM and File Service URLs, public MCP hostname/origins, and choose the
-physical GPU exposed to the container:
+**改了代码、依赖或镜像内的配置文件**，先构建生产镜像，再重新创建容器。
 
 ```bash
+docker build -f Dockerfile.gpu -t image-translation:production .
+docker compose -f docker-compose.production.yml up -d --force-recreate image-translation
+docker compose -f docker-compose.production.yml ps
+docker compose -f docker-compose.production.yml logs --since=2m image-translation
+```
+
+上述构建命令使用 Compose 的默认镜像标签。宿主机端口、绑定地址、物理 GPU 和镜像标签分别由 `IMAGE_TRANSLATION_PORT`、`IMAGE_TRANSLATION_BIND_ADDRESS`、`IMAGE_TRANSLATION_GPU_ID` 和 `IMAGE_TRANSLATION_IMAGE` 控制。按上述命令启动时，Compose 从 shell 或项目 `.env` 读取这四项；默认物理 GPU 为 `1`，对应容器内的 `OCR_GPU_ID=0`。
+
+### 本地构建与运行（`docker-compose.yml`）
+
+```bash
+# 首次部署且 .env.production 尚不存在时，复制生产模板
+test -f .env.production || cp .env.production.example .env.production
+# 修改 LLM/File Service 地址、MCP 公网域名/来源，并选择暴露给容器的物理 GPU
 export NVIDIA_VISIBLE_DEVICES=0
-```
 
-Build and start locally:
-
-```bash
 docker compose build
 docker compose up -d
-docker compose ps
 docker compose logs -f image-translation
 ```
 
-Verify liveness and OCR readiness:
-
-```bash
-curl --fail http://127.0.0.1:8000/health/live
-curl --fail http://127.0.0.1:8000/health/ready
-```
-
-For repeatable deployment, build the image once in CI, push it to a private
-registry, and let production hosts pull that immutable image:
+CI 推送与生产拉取：
 
 ```bash
 export IMAGE_TRANSLATION_IMAGE=registry.example.com/image-translation:0.1.0-gpu-cu130
-docker compose build
-docker compose push
+docker compose build && docker compose push
 
-# On a production host with .env.production already configured:
-docker compose pull
-docker compose up -d
+# 生产主机（使用预构建镜像与 docker-compose.production.yml，默认映射 8030:8000 并只读挂载宿主机 Noto 字体）
+docker compose -f docker-compose.production.yml pull
+docker compose -f docker-compose.production.yml up -d
+
 ```
 
-The host needs a compatible NVIDIA driver, Docker Engine, Docker Compose, and
-NVIDIA Container Toolkit. It does not need Conda, PaddleOCR, PaddlePaddle, or
-the model files installed separately.
-
-`OCR_REQUIRE_LOCAL_MODELS=true` makes the container fail before OCR starts if
-one of the configured model directories is missing. The application passes
-the following explicit paths to PaddleOCR instead of relying on a user-home
-cache:
+生产环境通过 `OCR_REQUIRE_LOCAL_MODELS=true` 与以下显式目录（见 `.env.production.example`）加载内置模型，运行时读取各目录 `inference.yml` 中的 `Global.model_name` 传给 PaddleOCR，避免与 SDK 默认模型混用：
 
 ```dotenv
 OCR_TEXTLINE_MODEL_DIR=/opt/paddlex-cache/official_models/PP-LCNet_x1_0_textline_ori
@@ -261,155 +267,30 @@ OCR_DETECTION_MODEL_DIR=/opt/paddlex-cache/official_models/PP-OCRv4_mobile_det
 OCR_RECOGNITION_MODEL_DIR=/opt/paddlex-cache/official_models/en_PP-OCRv4_mobile_rec
 ```
 
-The model artifacts are small compared with the GPU runtime. Most image size
-comes from PaddlePaddle GPU and its CUDA, cuDNN, cuBLAS, and cuFFT libraries.
-Use registry and Docker layer caching rather than installing these packages on
-every production start.
-
-The existing `Dockerfile` remains a lightweight development shell. Use
-`Dockerfile.gpu` or `docker-compose.yml` for production.
-
-## MCP access
-
-The same process exposes the URL-based REST endpoint and an MCP Streamable HTTP
-endpoint. MCP is enabled by default at:
-
-```text
-http://127.0.0.1:8000/mcp
-```
-
-The MCP server currently exposes one structured tool:
-
-```text
-translate_image_from_url(image_url, language, segment=False, dry_run=False)
-```
-
-The tool uses the same URL download, byte translation, and default-bucket
-persistence path as REST. It returns complete source and result URLs,
-`request_id`, `duration_ms`, and translated text regions. Agents pass a URL
-rather than image bytes or storage bucket/key fields.
-
-Set `dry_run=true` to validate URL syntax and translation options and return a
-structured plan without downloading, running OCR/translation, or uploading.
-Dry-run does not resolve DNS, verify source accessibility, or check storage
-permissions. Omitting it performs the real synchronous translation.
-The MCP call requires an explicit translation direction. Auto-detection modes
-use `any_<target>` with language or locale target codes:
-
-| Mode | Target language | Font setting |
-| --- | --- | --- |
-| `any_zh_cn` | Simplified Chinese | `FONT_ZH_CN_FILE` |
-| `any_zh_tw` | Traditional Chinese (Taiwan) | `FONT_ZH_TW_FILE` |
-| `any_zh` | Simplified Chinese (compatibility alias) | `FONT_ZH_CN_FILE` |
-| `any_en` | English | `FONT_LATIN_FILE` |
-| `any_ja` | Japanese | `FONT_JA_FILE` |
-| `any_ko` | Korean | `FONT_KO_FILE` |
-| `any_fr` | French | `FONT_LATIN_FILE` |
-| `any_ar` | Modern Standard Arabic | `FONT_ARABIC_FILE` |
-| `any_de` | German | `FONT_LATIN_FILE` |
-| `any_ru` | Russian | `FONT_CYRILLIC_FILE` |
-| `any_nl` | Dutch | `FONT_LATIN_FILE` |
-| `any_pt` | Portuguese | `FONT_LATIN_FILE` |
-| `any_th` | Thai | `FONT_THAI_FILE` |
-| `any_es` | Spanish | `FONT_LATIN_FILE` |
-| `any_it` | Italian | `FONT_LATIN_FILE` |
-| `any_vi` | Vietnamese | `FONT_VIETNAMESE_FILE` |
-| `any_id` | Indonesian | `FONT_LATIN_FILE` |
-
-`any_zh_cn` and `any_zh_tw` also process Chinese source text so they can convert
-between Simplified and Traditional Chinese. The legacy `any_zh`, `en_zh`, and
-`zh_en` directions remain supported, and the REST
-endpoint retains its existing `en_zh` default. The configured `FONT_FILE` must
-contain glyphs for the selected target language and remains the fallback when a
-language-specific font variable is absent. `FONT_ZH_FILE` is retained as a
-compatibility fallback for both Chinese variants when the newer variables are
-unset. Font paths are read at startup, but
-files are loaded only when that target language is rendered. Download or copy
-the configured Noto files into the deployment before translating. Arabic uses
-right-to-left shaping when Pillow was built with RAQM support.
-
-Variable Noto fonts (`*-VF.ttf`) are rendered explicitly at Medium weight (500),
-including during text measurement, rather than using the font's default weight.
-Static fonts retain the weight embedded in their file; configure a Medium or
-Semibold static font file if not using variable fonts. Font weight does not
-change the sampled text color or the image resampling pipeline.
-
-Test the endpoint with MCP Inspector after the service is running:
-
-```bash
-npx -y @modelcontextprotocol/inspector
-```
-
-Then connect the Inspector to `http://127.0.0.1:8000/mcp`.
-
-`MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` intentionally default to local
-clients. Before deploying behind a hostname, replace them with the exact public
-host and browser origins. Do not expose this compute-intensive tool publicly
-without TLS, authentication, rate limiting, and request quotas. The first
-version does not configure an OAuth provider; keep it on a trusted network until
-deployment authentication is added.
-
-The OCR runtime is process-local and loads PaddleOCR once. Run one Uvicorn
-worker per service instance; using multiple Uvicorn workers loads a separate OCR
-runtime in every worker.
-
-Run the focused unit-test suite with:
+## 测试与项目结构
 
 ```bash
 python -m pytest
 ```
 
-Pytest uses importlib import mode so duplicate test filenames in legacy copied
-test directories cannot shadow one another. Only `test_*.py` files are
-collected automatically, and legacy copied `unit_tests`, `integration`, and
-`integration_tests` directories are excluded from the default suite. The
-`tests/integration/*_test.py` files are manual scripts that may initialize
-PaddleOCR or call live upstream services and should be run explicitly when
-those dependencies are available.
+默认仅收集 `tests/test_*.py` 单元测试（已启用 `importlib` 模式并排除 `tests/integration`）；`tests/integration/*_test.py` 为依赖真实 PaddleOCR 或上游服务的手动验证脚本，按需显式执行。
 
-FastAPI route paths are bound at application startup, so route configuration
-changes require a restart. Uvicorn reload can be enabled locally with
-`SERVER_RELOAD=true`.
-# poll scm test
-
-
-## File Service integration
-
-所有文件持久化与下载均经过 file-service，配置见 [文件服务接入](docs/file-service-integration.md)。
-
-
-## 静态翻译工作台 API
-
-`translation-web` 已重构为 Vite + React 静态应用，不再部署前端 Node.js 服务。
-本服务提供 `/api/web/images/`，复用现有图片翻译服务与 File Service 客户端：
-
-| 接口 | 行为 |
-| --- | --- |
-| `POST /api/web/images/upload` | multipart 字段 `file`，JPG/PNG/WEBP，最多 20 MiB；校验真实内容后上传 File Service，返回 `file_id`、`image_url`、`files[]` |
-| `POST /api/web/images/translate` | 原 URL 请求加可选 UUID `file_id`；有 ID 时先续签，再调用已有同步翻译流程 |
-| `GET /api/web/images/files/{file_id}/content?download=true` | 使用服务端身份向 File Service 流式读取；每次检查 ACL，响应 no-store |
-
-依赖新增 `python-multipart`，更新环境后重启 API。服务端 `FILE_SERVICE_BASE_URL`、
-`FILE_SERVICE_TOKEN`、`FILE_SERVICE_STORAGE_NAMESPACE` 沿用现有 File Service 配置。
-若上传返回 `401 invalid_service_identity`，检查运行中的图片翻译服务是否加载了与 File Service 一致的 `FILE_SERVICE_TOKEN`，以及 File Service 是否允许配置了服务 Token 的无用户调用（`FILE_SERVICE_LEGACY_USER_ID`）。生产 Compose 从 `.env.production` 注入变量，修改后用 `docker compose -f docker-compose.production.yml up -d --force-recreate --no-deps image-translation` 重建容器。
-不得把 Token 写入前端 VITE 变量。上传不重试；续签失败保留已创建的 `file_id`。
-原 `/llm/image-translate` 和 MCP 契约不变；网页专用可选 `file_id` 不扩展到原生协议。
-新接口沿用部署环境的网关访问控制，不另外提供用户登录或租户身份映射。
-
-Nginx 将 `/translation/api/images/` 代理至 `http://192.168.3.67:8030/api/web/images/`，
-请求体上限 21 MiB，读取超时 240 秒。`translation-web/dist` 由 Nginx 直接提供。
-无需在生产运行 Vinext、Wrangler 或前端 Node.js 服务。GPU/OCR/模型部署方式不变。
-
-## 跨工具任务管理
-
-可选接入同级 `task-service`。设置 `TASK_SERVICE_BASE_URL`、本服务专用 `TASK_SERVICE_TOKEN` 和`TASK_SERVICE_DATABASE_URL`，或使用任务服务生成的 `.env.task-service`；进程环境优先。未配置时保持独立运行。
-
-业务任务在共用执行边界登记，因此网页和 MCP 不会分别重复登记。状态与待发送快照保存在 PostgreSQL，后台报送并支持中央轮询校准。内部 `/internal/task-tracking/*` 使用本服务专用凭据，供任务服务读取，不需要开放到公共代理。
-
-接入方式、凭据生成、owner 边界和恢复语义见同级 `task-service/README.md`。开启接入后创建的新任务会统一登记。
-
-任务跟踪存储统一使用 PostgreSQL 的 task_mgmt schema；启动前由 task-service 执行 Alembic 迁移。工具只维护 producer_* 表，中央任务状态仍通过 HTTP 上报；多实例使用领取锁和实例租约。表结构、配置和启动步骤见同级 task-service/docs/postgresql.md。
-
-### Model Harbor chat API
-
-Translation and OCR recognition call `LLM_API_BASE_URL` + `/v1/chat/completions` (override the path with `LLM_CHAT_ENDPOINT`). Set `LLM_MODEL` to a registered multimodal model; the default is `gemma4-26b-a4b`. Set `LLM_API_KEY` when the gateway requires bearer authentication. Requests explicitly disable thinking and streaming. Each text or image is a separate request; `LLM_BATCH_SIZE` bounds concurrent calls and results retain their input order. Truncated, empty or failed responses fail the job. Existing legacy endpoint settings are ignored. Deploy this client before removing the old gateway endpoints. The Gemma route and image support must be enabled in the deployed gateway and engine.
+```text
+image-translation/
+├── server.py                        # Uvicorn 启动入口
+├── configs/
+│   ├── prompts/                     # vision.json（识别/语种检测）与 translations.json（翻译提示词）
+│   └── no_translate_terms.json      # 分类不翻译术语表
+├── scripts/                         # GPU 镜像构建期模型预下载、SHA-256 校验与容器入口脚本
+├── docs/file-service-integration.md # File Service 接入规范
+└── src/image_translation/
+    ├── config.py / errors.py        # 强类型环境配置校验与统一异常体系
+    ├── contracts/                   # 语言枚举与 REST/MCP 共享请求响应模型
+    ├── api/                         # main.py（REST/内部/健康）、web.py（工作台）、tasks.py（异步任务）
+    ├── mcp/                         # MCP Streamable HTTP 服务端与工具定义
+    ├── services/                    # 共享核心编排（解码、持久化、OCR、翻译与回填）
+    ├── runtime/                     # 进程内 OCR Worker 生命周期管理
+    ├── clients/                     # 模型网关、安全图片下载、File Service 与 Task Service 客户端
+    ├── components/                  # PaddleOCR 3.x 适配、文本框合并、术语过滤、字体排版渲染
+    └── utils/                       # 图片切分/编码、LLM 识别与翻译调用封装
+```

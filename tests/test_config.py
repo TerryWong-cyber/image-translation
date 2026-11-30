@@ -33,7 +33,7 @@ class SettingsTest(unittest.TestCase):
         self.assertIsNone(settings.ocr.detection_model_dir)
         self.assertEqual(
             settings.llm.translation_url,
-            "http://127.0.0.1:5051/v1/chat/completions",
+            "http://127.0.0.1:5057/v1/chat/completions",
         )
         self.assertTrue(settings.prompts.translate_zh_en.endswith("\n"))
         self.assertIn("English", settings.prompts.translate_any_en)
@@ -52,18 +52,18 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("Italian", settings.prompts.translate_any_it)
         self.assertIn("Vietnamese", settings.prompts.translate_any_vi)
         self.assertIn("Indonesian", settings.prompts.translate_any_id)
-        self.assertEqual(settings.paths.font_zh_file.name, "NotoSansSC-Regular.ttf")
-        self.assertEqual(settings.paths.font_zh_cn_file.name, "NotoSansSC-Regular.ttf")
-        self.assertEqual(settings.paths.font_zh_tw_file.name, "NotoSansTC-Regular.ttf")
-        self.assertEqual(settings.paths.font_latin_file.name, "NotoSans-Regular.ttf")
-        self.assertEqual(settings.paths.font_ja_file.name, "NotoSansJP-Regular.ttf")
-        self.assertEqual(settings.paths.font_ko_file.name, "NotoSansKR-Regular.ttf")
-        self.assertEqual(settings.paths.font_arabic_file.name, "NotoSansArabic-Regular.ttf")
-        self.assertEqual(settings.paths.font_cyrillic_file.name, "NotoSansCyrillic-Regular.ttf")
-        self.assertEqual(settings.paths.font_thai_file.name, "NotoSansThai-Regular.ttf")
+        self.assertEqual(settings.paths.font_zh_file.name, "NotoSansSC-VF.ttf")
+        self.assertEqual(settings.paths.font_zh_cn_file.name, "NotoSansSC-VF.ttf")
+        self.assertEqual(settings.paths.font_zh_tw_file.name, "NotoSansTC-VF.ttf")
+        self.assertEqual(settings.paths.font_latin_file.name, "NotoSans-VF.ttf")
+        self.assertEqual(settings.paths.font_ja_file.name, "NotoSansJP-VF.ttf")
+        self.assertEqual(settings.paths.font_ko_file.name, "NotoSansKR-VF.ttf")
+        self.assertEqual(settings.paths.font_arabic_file.name, "NotoSansArabic-VF.ttf")
+        self.assertEqual(settings.paths.font_cyrillic_file.name, "NotoSans-VF.ttf")
+        self.assertEqual(settings.paths.font_thai_file.name, "NotoSansThai-VF.ttf")
         self.assertEqual(
             settings.paths.font_vietnamese_file.name,
-            "NotoSansVietnamese-Regular.ttf",
+            "NotoSans-VF.ttf",
         )
         self.assertEqual(settings.prompts.vision_file.name, "vision.json")
         self.assertEqual(settings.prompts.translations_file.name, "translations.json")
