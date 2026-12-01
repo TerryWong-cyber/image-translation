@@ -1,12 +1,11 @@
 import os
 import unittest
-from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from image_translation.components.text_filter.translation_filter import should_translate
 from image_translation.config import get_settings
-
-EXAMPLE_ENV = Path(__file__).resolve().parents[1] / ".env.example"
+from tests import host_test_environment
 
 
 class TranslationFilterTest(unittest.TestCase):
@@ -14,7 +13,9 @@ class TranslationFilterTest(unittest.TestCase):
         get_settings.cache_clear()
 
     def test_should_translate_uses_configured_terms_and_language_rules(self):
-        with patch.dict(os.environ, {"IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV)}, clear=True):
+        with TemporaryDirectory() as models, patch.dict(
+            os.environ, host_test_environment(models), clear=True
+        ):
             get_settings.cache_clear()
             self.assertFalse(should_translate("12 mm"))
             self.assertFalse(should_translate("2.5 GHz"))

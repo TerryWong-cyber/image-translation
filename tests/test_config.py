@@ -5,35 +5,39 @@ from pathlib import Path
 from unittest.mock import patch
 
 from image_translation.config import ConfigurationError, get_settings
-
-EXAMPLE_ENV = Path(__file__).resolve().parents[1] / ".env.example"
+from tests import EXAMPLE_ENV, host_test_environment
 
 
 class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        models = tempfile.TemporaryDirectory()
+        self.addCleanup(models.cleanup)
+        self.env = host_test_environment(models.name)
+
     def tearDown(self):
         get_settings.cache_clear()
 
     def test_loads_typed_settings_and_builds_urls(self):
-        with patch.dict(os.environ, {"IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV)}, clear=True):
+        with patch.dict(os.environ, self.env, clear=True):
             get_settings.cache_clear()
             settings = get_settings()
 
         self.assertEqual(settings.server.port, 8000)
-        self.assertTrue(settings.server.reload)
+        self.assertFalse(settings.server.reload)
         self.assertTrue(settings.mcp.enabled)
         self.assertEqual(settings.mcp.path, "/mcp")
         self.assertTrue(settings.mcp.stateless_http)
         self.assertEqual(settings.mcp.max_concurrency, 2)
         self.assertIn("localhost", settings.mcp.allowed_hosts)
         self.assertIn("localhost:*", settings.mcp.allowed_hosts)
-        self.assertEqual(settings.ocr.device, "cpu")
+        self.assertEqual(settings.ocr.device, "gpu")
         self.assertEqual(settings.ocr.gpu_id, 0)
         self.assertEqual(settings.ocr.version, "PP-OCRv4")
-        self.assertFalse(settings.ocr.require_local_models)
-        self.assertIsNone(settings.ocr.detection_model_dir)
+        self.assertTrue(settings.ocr.require_local_models)
+        self.assertEqual(settings.ocr.detection_model_dir, Path(self.env["OCR_DETECTION_MODEL_DIR"]))
         self.assertEqual(
             settings.llm.translation_url,
-            "http://127.0.0.1:5057/v1/chat/completions",
+            "http://host.docker.internal:5057/v1/chat/completions",
         )
         self.assertTrue(settings.prompts.translate_zh_en.endswith("\n"))
         self.assertIn("English", settings.prompts.translate_any_en)
@@ -71,7 +75,7 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("pcb", settings.text_translation.no_translate_terms)
 
     def test_binary_api_is_disabled_and_requires_token_when_enabled(self):
-        with patch.dict(os.environ, {"IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV)}, clear=True):
+        with patch.dict(os.environ, self.env, clear=True):
             get_settings.cache_clear()
             self.assertFalse(get_settings().api.binary_enabled)
             with patch.dict(os.environ, {"API_BINARY_ENABLED": "true"}):
@@ -86,33 +90,33 @@ class SettingsTest(unittest.TestCase):
 
     def test_process_environment_overrides_dotenv(self):
         env = {
-            "IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV),
+            **self.env,
             "SERVER_PORT": "9123",
-            "SERVER_RELOAD": "false",
+            "SERVER_RELOAD": "true",
         }
         with patch.dict(os.environ, env, clear=True):
             get_settings.cache_clear()
             settings = get_settings()
 
         self.assertEqual(settings.server.port, 9123)
-        self.assertFalse(settings.server.reload)
+        self.assertTrue(settings.server.reload)
 
     def test_ocr_device_can_be_selected_from_environment(self):
         env = {
-            "IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV),
-            "OCR_DEVICE": "GPU",
+            **self.env,
+            "OCR_DEVICE": "CPU",
             "OCR_GPU_ID": "2",
         }
         with patch.dict(os.environ, env, clear=True):
             get_settings.cache_clear()
             settings = get_settings()
 
-        self.assertEqual(settings.ocr.device, "gpu")
+        self.assertEqual(settings.ocr.device, "cpu")
         self.assertEqual(settings.ocr.gpu_id, 2)
 
     def test_invalid_ocr_device_fails_fast(self):
         env = {
-            "IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV),
+            **self.env,
             "OCR_DEVICE": "auto",
         }
         with patch.dict(os.environ, env, clear=True):
@@ -122,7 +126,7 @@ class SettingsTest(unittest.TestCase):
 
     def test_invalid_ocr_version_fails_fast(self):
         env = {
-            "IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV),
+            **self.env,
             "OCR_VERSION": "PP-OCRv2",
         }
         with patch.dict(os.environ, env, clear=True):
@@ -139,7 +143,7 @@ class SettingsTest(unittest.TestCase):
             for path in (orientation, detection, recognition):
                 path.mkdir()
             env = {
-                "IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV),
+                **self.env,
                 "OCR_REQUIRE_LOCAL_MODELS": "true",
                 "OCR_TEXTLINE_MODEL_DIR": str(orientation),
                 "OCR_DETECTION_MODEL_DIR": str(detection),
@@ -155,8 +159,10 @@ class SettingsTest(unittest.TestCase):
 
     def test_required_local_ocr_models_fail_fast_when_missing(self):
         env = {
-            "IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV),
+            **self.env,
             "OCR_REQUIRE_LOCAL_MODELS": "true",
+            "OCR_DETECTION_MODEL_DIR": "",
+            "OCR_RECOGNITION_MODEL_DIR": "",
         }
         with patch.dict(os.environ, env, clear=True):
             get_settings.cache_clear()
@@ -166,8 +172,9 @@ class SettingsTest(unittest.TestCase):
     def test_detection_and_recognition_model_dirs_are_atomic(self):
         with tempfile.TemporaryDirectory() as model_root:
             env = {
-                "IMAGE_TRANSLATION_ENV_FILE": str(EXAMPLE_ENV),
+                **self.env,
                 "OCR_DETECTION_MODEL_DIR": model_root,
+                "OCR_RECOGNITION_MODEL_DIR": "",
             }
             with patch.dict(os.environ, env, clear=True):
                 get_settings.cache_clear()
@@ -206,7 +213,11 @@ class SettingsTest(unittest.TestCase):
             env_file.flush()
             with patch.dict(
                 os.environ,
-                {"IMAGE_TRANSLATION_ENV_FILE": env_file.name},
+                {
+                    "IMAGE_TRANSLATION_ENV_FILE": env_file.name,
+                    "PROMPTS_DIR": self.env["PROMPTS_DIR"],
+                    "NO_TRANSLATE_TERMS_FILE": self.env["NO_TRANSLATE_TERMS_FILE"],
+                },
                 clear=True,
             ):
                 get_settings.cache_clear()
@@ -216,6 +227,8 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.mcp.path, "/mcp")
         self.assertEqual(settings.mcp.max_request_body_size, 1024 * 1024)
         self.assertEqual(settings.ocr.device, "cpu")
+        self.assertFalse(settings.ocr.require_local_models)
+        self.assertIsNone(settings.ocr.detection_model_dir)
         self.assertEqual(settings.ocr.gpu_id, 0)
         self.assertEqual(settings.ocr.version, "PP-OCRv4")
         self.assertEqual(settings.paths.font_latin_file, settings.paths.font_file)

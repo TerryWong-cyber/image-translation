@@ -30,7 +30,7 @@ def download_models(cache_home: Path, use_textline_orientation: bool,
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cache-home", type=Path, required=True)
-    # This helper matches Dockerfile.gpu and the runtime's explicit model paths.
+    # This helper matches the Dockerfile and the runtime's explicit model paths.
     parser.add_argument("--language", choices=["en"], default="en")
     parser.add_argument("--ocr-version", choices=["PP-OCRv4"], default="PP-OCRv4")
     parser.add_argument("--model-source", choices=["modelscope"], default="modelscope")

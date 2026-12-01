@@ -9,5 +9,6 @@ build/
 *.egg-info/
 .idea/
 .env
-.env.production
+.env.*
+!.env.example
 *.DS_Store

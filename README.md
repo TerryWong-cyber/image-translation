@@ -19,6 +19,8 @@ Image Translation (:8000)
 
 ## 快速开始
 
+在生产服务器上请按 [GPU 部署步骤](#生产日常操作) 构建和启动容器。以下步骤用于在本机直接运行 Python。
+
 ### 1. 准备独立环境并安装
 
 建议使用独立虚拟环境，避免 PaddleOCR 3.x / PaddleX 的 OpenCV 依赖与 vLLM 等模型服务冲突：
@@ -38,9 +40,12 @@ conda activate image-translation
 
 ### 2. 配置并启动
 
+首次配置时运行 `test -f .env || cp .env.example .env`。模板使用 GPU 容器的路径。在本机直接运行时，先在 `.env` 填写本机可访问的模型网关、File Service 地址和字体路径，再设置以下几项。
+
+- 将 `PROMPTS_DIR` 设为 `configs/prompts`，`NO_TRANSLATE_TERMS_FILE` 设为 `configs/no_translate_terms.json`。
+- 使用 CPU 时设置 `OCR_DEVICE=cpu`。使用本机已有模型时，将 `OCR_TEXTLINE_MODEL_DIR`、`OCR_DETECTION_MODEL_DIR`、`OCR_RECOGNITION_MODEL_DIR` 指向对应目录。由 PaddleOCR 下载模型时，清空这三项并设置 `OCR_REQUIRE_LOCAL_MODELS=false`。
+
 ```bash
-cp .env.example .env
-# 按需修改 .env 中的 OCR_DEVICE、LLM_API_BASE_URL、FILE_SERVICE_* 与字体路径
 python server.py
 ```
 
@@ -200,7 +205,7 @@ OCR 视觉识别、语种检测与文本翻译统一调用 `LLM_API_BASE_URL` + 
 
 ## Docker 生产部署（GPU）
 
-`Dockerfile.gpu` 为生产镜像（`Dockerfile` 仅为轻量开发镜像）：基于 CUDA 13 安装 PaddlePaddle GPU `3.3.0` 与 `.[gpu]`，并在**构建期**通过 ModelScope 快照 API 预下载 3 个固定英文 `PP-OCRv4` 模型至 `/opt/paddlex-cache/official_models`，同时写入 SHA-256 清单 `/opt/paddlex-cache/models.sha256.json`。
+`Dockerfile` 构建 GPU 生产镜像，安装 CUDA 13 版 PaddlePaddle GPU `3.3.0` 与 `.[gpu]`，并在**构建期**通过 ModelScope 快照 API 预下载 3 个固定英文 `PP-OCRv4` 模型至 `/opt/paddlex-cache/official_models`，同时写入 SHA-256 清单 `/opt/paddlex-cache/models.sha256.json`。
 
 ```text
 PP-LCNet_x1_0_textline_ori
@@ -209,57 +214,40 @@ en_PP-OCRv4_mobile_rec
 ```
 
 - 构建期不导入 Paddle 推理运行时，**无需 GPU 或 `libcuda.so.1`**；容器启动前由入口脚本校验本地模型完整性，运行时不联网下载。
-- 宿主机仅需兼容的 NVIDIA 驱动、Docker Engine、Docker Compose 与 NVIDIA Container Toolkit（无需安装 Conda、Paddle 或模型文件）。镜像体积主要由 PaddlePaddle GPU 及 CUDA/cuDNN 依赖决定，建议在 CI 构建推送私有仓库供生产拉取。
+- 宿主机仅需兼容的 NVIDIA 驱动、Docker Engine、Docker Compose 与 NVIDIA Container Toolkit（无需安装 Conda、Paddle 或模型文件）。
+- 镜像体积主要由 PaddlePaddle GPU 及 CUDA/cuDNN 依赖决定。若由 CI 推送预构建镜像，在生产主机的 `.env` 中将 `IMAGE_TRANSLATION_IMAGE` 设为 CI 发布的标签，用 `docker compose pull image-translation` 下载镜像。
 
 ### 生产日常操作
 
-生产 Compose 从 `.env.production` 读取容器配置，默认把宿主机端口 `8030` 映射到容器端口 `8000`。首次部署且该文件尚不存在时，运行 `cp .env.production.example .env.production`，填写实际模型网关、File Service 地址与凭据。直接运行 `python server.py` 时使用本地 `.env`。
+在项目根目录运行 `docker compose` 会使用 `docker-compose.yml`。容器从 `.env` 读取配置，默认映射宿主机端口 `8030` 到容器端口 `8000`，并只读挂载宿主机已有的字体目录 `/usr/share/fonts/opentype/noto`。
 
-**只改 `.env.production`**，重新创建容器即可加载新值。
+- **已有生产服务器升级**时，如果还在使用 `.env.production`，先将旧 `.env` 中自定义的 Compose 参数（如 `IMAGE_TRANSLATION_PORT`、`IMAGE_TRANSLATION_GPU_ID`）合入该生产文件，再运行 `mv .env.production .env`。这样会沿用服务器现有的地址和凭据。
+- **全新部署**时，运行 `test -f .env || cp .env.example .env`，填写模型网关、File Service 地址与凭据，按需配置 MCP 域名与来源。
 
-```bash
-docker compose -f docker-compose.production.yml up -d --force-recreate image-translation
-docker compose -f docker-compose.production.yml ps
-docker compose -f docker-compose.production.yml logs --tail=100 -f image-translation
-```
-
-**改了代码、依赖或镜像内的配置文件**，先构建生产镜像，再重新创建容器。
+**首次从源码部署，或改了代码、依赖、`Dockerfile`、镜像内的配置文件**，用一条命令构建镜像并启动服务。Compose 使用项目根目录的 `Dockerfile`，默认镜像标签为 `image-translation:production`。
 
 ```bash
-docker build -f Dockerfile.gpu -t image-translation:production .
-docker compose -f docker-compose.production.yml up -d --force-recreate image-translation
-docker compose -f docker-compose.production.yml ps
-docker compose -f docker-compose.production.yml logs --since=2m image-translation
+docker compose up -d --build image-translation
 ```
 
-上述构建命令使用 Compose 的默认镜像标签。宿主机端口、绑定地址、物理 GPU 和镜像标签分别由 `IMAGE_TRANSLATION_PORT`、`IMAGE_TRANSLATION_BIND_ADDRESS`、`IMAGE_TRANSLATION_GPU_ID` 和 `IMAGE_TRANSLATION_IMAGE` 控制。按上述命令启动时，Compose 从 shell 或项目 `.env` 读取这四项；默认物理 GPU 为 `1`，对应容器内的 `OCR_GPU_ID=0`。
-
-### 本地构建与运行（`docker-compose.yml`）
+**只改 `.env`**，用本地已有的生产镜像重新创建容器，加载新的环境变量。
 
 ```bash
-# 首次部署且 .env.production 尚不存在时，复制生产模板
-test -f .env.production || cp .env.production.example .env.production
-# 修改 LLM/File Service 地址、MCP 公网域名/来源，并选择暴露给容器的物理 GPU
-export NVIDIA_VISIBLE_DEVICES=0
-
-docker compose build
-docker compose up -d
-docker compose logs -f image-translation
+docker compose up -d --no-build --pull never --force-recreate image-translation
 ```
 
-CI 推送与生产拉取：
+两种操作后都可以查看容器状态和最近两分钟的日志。
 
 ```bash
-export IMAGE_TRANSLATION_IMAGE=registry.example.com/image-translation:0.1.0-gpu-cu130
-docker compose build && docker compose push
-
-# 生产主机（使用预构建镜像与 docker-compose.production.yml，默认映射 8030:8000 并只读挂载宿主机 Noto 字体）
-docker compose -f docker-compose.production.yml pull
-docker compose -f docker-compose.production.yml up -d
-
+docker compose ps
+docker compose logs --since=2m image-translation
 ```
 
-生产环境通过 `OCR_REQUIRE_LOCAL_MODELS=true` 与以下显式目录（见 `.env.production.example`）加载内置模型，运行时读取各目录 `inference.yml` 中的 `Global.model_name` 传给 PaddleOCR，避免与 SDK 默认模型混用：
+要持续跟踪日志，运行 `docker compose logs --tail=100 -f image-translation`。
+
+默认分配宿主机上的物理 GPU `1`，容器内编号为 `0`。如需调整宿主机端口、绑定地址、物理 GPU 或镜像标签，在 shell 或项目 `.env` 中分别设置 `IMAGE_TRANSLATION_PORT`、`IMAGE_TRANSLATION_BIND_ADDRESS`、`IMAGE_TRANSLATION_GPU_ID` 或 `IMAGE_TRANSLATION_IMAGE`。
+
+生产环境通过 `OCR_REQUIRE_LOCAL_MODELS=true` 与以下显式目录（见 `.env.example`）加载内置模型。运行时读取各目录 `inference.yml` 中的 `Global.model_name` 传给 PaddleOCR。
 
 ```dotenv
 OCR_TEXTLINE_MODEL_DIR=/opt/paddlex-cache/official_models/PP-LCNet_x1_0_textline_ori
